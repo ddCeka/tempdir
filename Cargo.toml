@@ -1,9 +1,9 @@
 [package]
 name = "tempdir"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "quickly create and manage temporary folders from the cmd"
-authors = ["ddCeka <ddCeka@github.com>"]
+authors = ["ddCeka"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ddCeka/tempdir"
