@@ -1,6 +1,10 @@
-# Manage temporary directories
+# tempdir
 
-Use `cargo install temp` and put the following in your `.bashrc` or `.zshrc` file.
+Manage temporary directories
+
+### Usage
+
+Use `cargo build --release` and put the following in your `.bashrc` or `.zshrc` file.
 Then use through the `t` command/function.
 
 ```
