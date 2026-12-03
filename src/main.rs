@@ -2,7 +2,6 @@ use clap::{Parser, Subcommand};
 use color_eyre::eyre::{bail, Context, ContextCompat};
 use color_eyre::Result;
 use fs_extra::dir::CopyOptions;
-use git_url_parse::GitUrl;
 use std::default::Default;
 use std::fs::read_link;
 use std::path::{Path, PathBuf};
@@ -95,13 +94,35 @@ enum CliCommand {
     Status,
 }
 
+fn create_dir_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(src, dst)
+    }
+}
+
+fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(path)
+    }
+}
+
 fn cleanup(tempdirs: &Path) -> Result<()> {
     for i in std::fs::read_dir(tempdirs).wrap_err(format!("read {tempdirs:?}"))? {
         let i = i.wrap_err("read direntry")?;
 
         if i.path().is_symlink() && !read_link(i.path()).wrap_err("read link")?.exists() {
             eprintln!("cleaning up stale symlink {:?}", i.path());
-            symlink::remove_symlink_auto(i.path()).wrap_err("remove symlink")?;
+            remove_dir_symlink(&i.path()).wrap_err("remove symlink")?;
         }
     }
 
@@ -118,9 +139,8 @@ fn main() -> Result<()> {
             exit(e.exit_code());
         }
     };
-    // let args = Cli::parse();
 
-    let home = home::home_dir().wrap_err("couldn't get home directory")?;
+    let home = std::env::home_dir().wrap_err("couldn't get home directory")?;
     let tempdirs = args.tempdirs.unwrap_or_else(|| home.join(TEMPDIRS));
     if !tempdirs.exists() {
         std::fs::create_dir_all(&tempdirs).wrap_err(format!("create tempdirs ({tempdirs:?})"))?;
@@ -170,7 +190,7 @@ fn main() -> Result<()> {
                 let original_target = read_link(p).wrap_err("read link")?;
 
                 // unlink the original reference
-                symlink::remove_symlink_auto(p).wrap_err("unlink")?;
+                remove_dir_symlink(p).wrap_err("unlink")?;
 
                 eprintln!("moving from {original_target:?} to {p:?}");
                 // but then move the original temporary dir to where the symlink used to be
@@ -220,7 +240,10 @@ fn main() -> Result<()> {
                 None
             }
         }
-        Some(CliCommand::Delete { all: true, name: _ }) => {delete_all(&tempdirs)?; None},
+        Some(CliCommand::Delete { all: true, name: _ }) => {
+            delete_all(&tempdirs)?;
+            None
+        }
         Some(CliCommand::Delete { all: false, name }) => {
             if let Some(i) =
                 in_tempdir(&tempdirs, &cwd, pwd.as_deref()).wrap_err("in tempdir while renaming")?
@@ -235,7 +258,7 @@ fn main() -> Result<()> {
                     eprintln!("{original_symlink:?} doesn't exist");
                     None
                 } else {
-                    symlink::remove_symlink_auto(&original_symlink)
+                    remove_dir_symlink(&original_symlink)
                         .wrap_err(format!("remove symlink {:?}", original_symlink))?;
                     delete(&original_symlink)?;
 
@@ -360,14 +383,22 @@ fn main() -> Result<()> {
             Some(res)
         }
         Some(CliCommand::Git { url }) => {
-            let name = GitUrl::parse(&url).wrap_err("couldn't parse git url")?.name;
+            let parsed = gix_url::parse(url.as_str()).wrap_err("couldn't parse git url")?;
+            let path_str = parsed.path.to_string();
+            let last_segment = path_str
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .wrap_err("git url missing repository name")?;
+            let name = last_segment.strip_suffix(".git").unwrap_or(last_segment);
 
-            if tempdirs.join(&name).exists() {
+            if tempdirs.join(name).exists() {
                 eprintln!("Tempdir {name} exists, going there");
                 Some(tempdirs.join(name))
             } else {
                 eprintln!("Cloning into tempdir: {name}");
-                let res = create_tempdir(&tempdirs, name.as_ref(), &cwd, pwd.as_deref(), true)?;
+                let res = create_tempdir(&tempdirs, name, &cwd, pwd.as_deref(), true)?;
 
                 let mut cmd = Command::new("git")
                     .arg("clone")
@@ -387,9 +418,13 @@ fn main() -> Result<()> {
 
     // the path printed here is where we will cd to after
     if let Some(i) = go_to {
-        println!("\n\n{}", i.to_string_lossy());
+        println!("
+
+{}", i.to_string_lossy());
     } else {
-        println!("\n\n{}", orig.to_string_lossy());
+        println!("
+
+{}", orig.to_string_lossy());
     }
     exit(0)
 }
@@ -418,7 +453,7 @@ fn shell(tempdirs: &Path, name: &str, cwd: &Path, pwd: &Option<PathBuf>) -> Resu
         // find the symlink target
         let target = std::fs::read_link(&res).wrap_err("read link")?;
         // unlink the link so only the /tmp/... remains
-        symlink::remove_symlink_auto(&res).wrap_err("unlink")?;
+        remove_dir_symlink(&res).wrap_err("unlink")?;
         // remove the /tmp/... dir too
         std::fs::remove_dir_all(target).wrap_err("remove dir")?;
     }
@@ -440,8 +475,8 @@ pub fn rename(old: &Path, new: &Path) -> Result<bool> {
         eprintln!("renaming tempdir {old:?} to {new:?}");
         // else unlink and create a new link
         let target = std::fs::read_link(old).wrap_err("read link")?;
-        symlink::remove_symlink_auto(old).wrap_err("unlink old")?;
-        symlink::symlink_auto(target, new).wrap_err("symlink new")?;
+        remove_dir_symlink(old).wrap_err("unlink old")?;
+        create_dir_symlink(&target, new).wrap_err("symlink new")?;
     }
     Ok(true)
 }
@@ -449,7 +484,7 @@ pub fn rename(old: &Path, new: &Path) -> Result<bool> {
 pub fn delete(path: &Path) -> Result<()> {
     if path.is_symlink() {
         eprintln!("deleting {:?}", path);
-        symlink::remove_symlink_auto(path).wrap_err(format!("remove symlink {:?}", path))?;
+        remove_dir_symlink(path).wrap_err(format!("remove symlink {:?}", path))?;
     } else {
         eprintln!("deleting {:?} (persistent)", path);
         std::fs::remove_dir_all(path)?;
@@ -550,8 +585,7 @@ pub fn delete_all(tempdirs: &Path) -> Result<()> {
     for i in std::fs::read_dir(tempdirs).wrap_err(format!("read {tempdirs:?}"))? {
         let i = i.wrap_err("read direntry")?;
         if i.metadata().wrap_err("get direntry metadata")?.is_symlink() {
-            symlink::remove_symlink_auto(i.path())
-                .wrap_err(format!("remove symlink {:?}", i.path()))?;
+            remove_dir_symlink(&i.path()).wrap_err(format!("remove symlink {:?}", i.path()))?;
             eprintln!("deleting {:?}", i.path());
         }
     }
@@ -576,13 +610,15 @@ pub fn create_tempdir(
         return Ok(pwd.unwrap_or(cwd).to_path_buf());
     }
 
-    let dir = tempdir::TempDir::new(TEMPDIR_PREFIX)
+    let dir = tempfile::Builder::new()
+        .prefix(TEMPDIR_PREFIX)
+        .tempdir()
         .wrap_err("create temp dir")?
-        .into_path();
+        .keep();
 
     Ok(if symlink {
         eprintln!("cd into {symlink_path:?}");
-        symlink::symlink_auto(dir, &symlink_path).wrap_err("create symlink")?;
+        create_dir_symlink(&dir, &symlink_path).wrap_err("create symlink")?;
 
         symlink_path
     } else {
