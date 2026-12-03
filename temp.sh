@@ -1,6 +1,5 @@
-#!/usr/bin/env bash
 # Create a temporary directory and cd into it
-function t() {
+t() {
     local dir
     if command -v tempdir >/dev/null 2>&1; then
         dir=$(command tempdir "$@" | command tail -n 1)
@@ -9,3 +8,12 @@ function t() {
     fi
     [[ -n "$dir" ]] && builtin cd "$dir" || return 1
 }
+
+# Register dynamic completions for the active shell
+if command -v tempdir >/dev/null 2>&1; then
+    if [[ -n "$ZSH_VERSION" ]]; then
+        eval "$(tempdir --completions zsh)"
+    elif [[ -n "$BASH_VERSION" ]]; then
+        eval "$(tempdir --completions bash)"
+    fi
+fi
