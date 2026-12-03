@@ -1,8 +1,12 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
+use clap_complete::env::Shells;
+use clap_complete::CompleteEnv;
 use color_eyre::eyre::{bail, Context, ContextCompat};
 use color_eyre::Result;
 use fs_extra::dir::CopyOptions;
 use std::default::Default;
+use std::ffi::OsStr;
 use std::fs::read_link;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -11,6 +15,43 @@ mod dl;
 
 const TEMPDIR_PREFIX: &str = "TEMPDIR";
 const TEMPDIRS: &str = ".cache";
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+}
+
+fn complete_tempdir_names(current: &OsStr) -> Vec<CompletionCandidate> {
+    let prefix = current.to_str().unwrap_or("");
+    let tempdirs = std::env::var_os("TEMPDIRS")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(TEMPDIRS)));
+
+    let Some(dir) = tempdirs else {
+        return Vec::new();
+    };
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with(prefix) {
+                return None;
+            }
+            let kind = if entry.path().is_symlink() {
+                "temporary"
+            } else {
+                "persistent"
+            };
+            Some(CompletionCandidate::new(name).help(Some(kind.into())))
+        })
+        .collect()
+}
 
 /// Usage:
 ///
@@ -22,7 +63,12 @@ const TEMPDIRS: &str = ".cache";
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Cli {
+    /// Generate shell completion script for bash or zsh
+    #[arg(long, value_enum)]
+    completions: Option<CompletionShell>,
+
     /// Optional name to operate on
+    #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
     name: Option<String>,
 
     /// The location to symlink the temporary directories to for easy access.
@@ -42,6 +88,7 @@ enum CliCommand {
     /// including `t shell` sessions
     Persist {
         /// the name of the dir to persist (you can also use the top-level name argument or by being in a tempdir)
+        #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
         name: Option<String>,
     },
 
@@ -65,6 +112,7 @@ enum CliCommand {
 
     /// rename the current or specified tempdir
     Rename {
+        #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
         from: Option<String>,
         to: Option<String>,
     },
@@ -77,6 +125,7 @@ enum CliCommand {
         all: bool,
 
         /// the name of the dir to delete (you can also use the top-level name argument or by being in a tempdir)
+        #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
         name: Option<String>,
     },
 
@@ -130,6 +179,7 @@ fn cleanup(tempdirs: &Path) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    CompleteEnv::with_factory(Cli::command).complete();
     color_eyre::install()?;
 
     let args: Cli = match Cli::try_parse() {
@@ -139,6 +189,27 @@ fn main() -> Result<()> {
             exit(e.exit_code());
         }
     };
+
+    if let Some(shell) = args.completions {
+        let shell_name = match shell {
+            CompletionShell::Bash => "bash",
+            CompletionShell::Zsh => "zsh",
+        };
+        let shells = Shells::builtins();
+        let completer = shells.completer(shell_name).expect("valid shell");
+        let mut buf = Vec::new();
+        completer
+            .write_registration("COMPLETE", "tempdir", "tempdir", "tempdir", &mut buf)
+            .wrap_err("generate completion script")?;
+        let script = String::from_utf8_lossy(&buf);
+        print!("{script}");
+        if matches!(shell, CompletionShell::Zsh) {
+            println!("compdef _clap_dynamic_completer_tempdir t");
+        } else {
+            println!("complete -o nospace -o bashdefault -F _clap_dynamic_completer_tempdir t");
+        }
+        exit(0);
+    }
 
     let home = std::env::home_dir().wrap_err("couldn't get home directory")?;
     let tempdirs = args.tempdirs.unwrap_or_else(|| home.join(TEMPDIRS));
@@ -418,13 +489,9 @@ fn main() -> Result<()> {
 
     // the path printed here is where we will cd to after
     if let Some(i) = go_to {
-        println!("
-
-{}", i.to_string_lossy());
+        println!("\n\n{}", i.to_string_lossy());
     } else {
-        println!("
-
-{}", orig.to_string_lossy());
+        println!("\n\n{}", orig.to_string_lossy());
     }
     exit(0)
 }
