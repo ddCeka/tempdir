@@ -1,5 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
+use clap_complete::env::Shells;
 use clap_complete::CompleteEnv;
 use color_eyre::eyre::{bail, Context, ContextCompat};
 use color_eyre::Result;
@@ -56,8 +57,7 @@ fn complete_tempdir_names(current: &OsStr) -> Vec<CompletionCandidate> {
 ///
 /// Source `temp.sh` in your `.zshrc` or `.bashrc`, then use `t`.
 #[derive(Parser, Debug)]
-#[command(author, version, about, bin_name = "t")]
-#[command(after_help = "Setup:\n  Source `temp.sh` in your .zshrc or .bashrc, then run `t`.")]
+#[command(name = "t", bin_name = "t", author, version, about)]
 struct Cli {
     /// Optional tempdir name
     #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
@@ -79,17 +79,17 @@ struct Cli {
 enum CliCommand {
     /// Persist the current or named tempdir
     Persist {
-        /// Tempdir name (or current tempdir)
+        /// Tempdir name (or run inside a tempdir)
         #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
         name: Option<String>,
     },
 
     /// Copy or move latest download into a tempdir
     Dl {
-        /// Tempdir name (default: file stem)
+        /// Tempdir name (defaults to download filename)
         name: Option<String>,
 
-        /// Move instead of copy
+        /// Move instead of copying the file
         #[arg(long, short)]
         r#move: bool,
     },
@@ -102,10 +102,8 @@ enum CliCommand {
 
     /// Rename the current or specified tempdir
     Rename {
-        /// New name (or source name if <TO> is given)
         #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
         from: Option<String>,
-        /// Target name
         to: Option<String>,
     },
 
@@ -116,7 +114,7 @@ enum CliCommand {
         #[arg(long, short)]
         all: bool,
 
-        /// Tempdir name (or current tempdir)
+        /// Tempdir name (or run inside a tempdir)
         #[arg(add = ArgValueCompleter::new(complete_tempdir_names))]
         name: Option<String>,
     },
@@ -187,7 +185,7 @@ fn main() -> Result<()> {
             CompletionShell::Bash => "bash",
             CompletionShell::Zsh => "zsh",
         };
-        let shells = clap_complete::env::Shells::builtins();
+        let shells = Shells::builtins();
         let completer = shells.completer(shell_name).expect("valid shell");
         let mut buf = Vec::new();
         completer
@@ -209,6 +207,7 @@ fn main() -> Result<()> {
         std::fs::create_dir_all(&tempdirs).wrap_err(format!("create tempdirs ({tempdirs:?})"))?;
     }
 
+    // first see if there are any stale symlinks (for after boot)
     cleanup(&tempdirs)?;
 
     let name = args
@@ -251,9 +250,11 @@ fn main() -> Result<()> {
 
                 let original_target = read_link(p).wrap_err("read link")?;
 
+                // unlink the original reference
                 remove_dir_symlink(p).wrap_err("unlink")?;
 
                 eprintln!("moving from {original_target:?} to {p:?}");
+                // but then move the original temporary dir to where the symlink used to be
                 fs_extra::dir::move_dir(
                     &original_target,
                     p,
@@ -296,7 +297,7 @@ fn main() -> Result<()> {
                     Some(tempdirs)
                 }
             } else {
-                eprintln!("not in a tempdir and no tempdir specified");
+                eprintln!("not in a tempdir and no tempdir specified (use --all if you want to delete them all)");
                 None
             }
         }
@@ -335,7 +336,7 @@ fn main() -> Result<()> {
                     Some(tempdirs)
                 }
             } else {
-                eprintln!("not in a tempdir and no tempdir specified (use --all to delete all)");
+                eprintln!("not in a tempdir and no tempdir specified (use --all if you want to delete them all)");
                 None
             }
         }
@@ -476,6 +477,7 @@ fn main() -> Result<()> {
         }
     };
 
+    // the path printed here is where we will cd to after
     if let Some(i) = go_to {
         println!("\n\n{}", i.to_string_lossy());
     } else {
@@ -496,14 +498,20 @@ fn shell(tempdirs: &Path, name: &str, cwd: &Path, pwd: &Option<PathBuf>) -> Resu
     }
 
     let mut cmd = Command::new(shell);
+    // this only sets the cd path which resolves symlinks
     cmd.current_dir(&res);
+    // but most shells actually show what path you're in based on `pwd` and PWD
+    // so we also set that
     cmd.env("PWD", &res);
     let mut child = cmd.spawn().wrap_err("spawn shell")?;
     child.wait().wrap_err("wait for child")?;
 
     if res.is_symlink() {
+        // find the symlink target
         let target = std::fs::read_link(&res).wrap_err("read link")?;
+        // unlink the link so only the /tmp/... remains
         remove_dir_symlink(&res).wrap_err("unlink")?;
+        // remove the /tmp/... dir too
         std::fs::remove_dir_all(target).wrap_err("remove dir")?;
     }
 
@@ -517,10 +525,12 @@ pub fn rename(old: &Path, new: &Path) -> Result<bool> {
     }
 
     if !old.is_symlink() {
+        // if it's a folder, rename normally
         eprintln!("renaming persistent tempdir {old:?} to {new:?}");
         std::fs::rename(old, new).wrap_err("rename")?;
     } else {
         eprintln!("renaming tempdir {old:?} to {new:?}");
+        // else unlink and create a new link
         let target = std::fs::read_link(old).wrap_err("read link")?;
         remove_dir_symlink(old).wrap_err("unlink old")?;
         create_dir_symlink(&target, new).wrap_err("symlink new")?;
